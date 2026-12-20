@@ -114,10 +114,11 @@ workflows:
         - $HOME/.pub-cache
         - $HOME/.gradle/caches
     triggering:
-      events:
-        - tag
-      tags:
-        - "v*"
+  events:
+    - tag
+  tag_patterns:
+    - pattern: "v*"
+      include: true
     scripts:
       - name: Extract project
         script: |
