@@ -1,0 +1,222 @@
+# WaveLight Codemagic configuration
+#
+# Instance type note:
+#   mac_mini_m2 is used because Codemagic's free personal plan includes macOS M2
+#   minutes and Android builds/tests run on macOS without an emulator. Linux
+#   instances (linux_x2: 8 vCPU / 32 GB, linux_x4) require billing enabled on the
+#   account. If your account has Linux enabled and you prefer it, change the single
+#   `instance_type:` value in both workflows below from mac_mini_m2 to linux_x2.
+#   Nothing else needs to change: the host DSP step uses clang++ (present on both).
+#
+# Upload BOTH files to the root of the connected Git repository:
+#   1) wavelight.zip
+#   2) codemagic.yaml (this file)
+# Codemagic will extract the complete Flutter project automatically.
+
+
+workflows:
+  android-debug:
+    name: WaveLight Android Debug
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      flutter: 3.50.3
+      java: 17
+    cache:
+      cache_paths:
+        - $HOME/.pub-cache
+        - $HOME/.gradle/caches
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: "*"
+          include: true
+          source: true
+    scripts:
+      - name: Extract uploaded WaveLight project
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          ARCHIVE="$CM_BUILD_DIR/wavelight.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "ERROR: $ARCHIVE was not found."
+            echo "Upload wavelight.zip beside codemagic.yaml in the connected repository root."
+            ls -la
+            exit 1
+          fi
+          echo "Extracting WaveLight project archive..."
+          unzip -oq "$ARCHIVE" -d "$CM_BUILD_DIR" -x codemagic.yaml
+          test -f "$CM_BUILD_DIR/pubspec.yaml"
+          test -d "$CM_BUILD_DIR/lib"
+          test -d "$CM_BUILD_DIR/android"
+          echo "WaveLight project extracted successfully."
+
+      - name: Validate project root
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          test -f pubspec.yaml
+          test -f android/app/build.gradle
+          echo "Building extracted WaveLight project from: $CM_BUILD_DIR"
+          ls -la | head -30
+
+      - name: Configure Android and Flutter paths
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_SDK="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          echo "Flutter SDK: $FLUTTER_SDK"
+          echo "Android SDK: $SDK_DIR"
+          test -d "$SDK_DIR"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$SDK_DIR" "$FLUTTER_SDK" > android/local.properties
+          flutter --version
+          java -version
+
+      - name: Resolve dependencies and regenerate code
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter pub get
+          flutter gen-l10n
+          dart run build_runner build --delete-conflicting-outputs
+
+      - name: Analyze and test
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter analyze --no-fatal-infos
+          # Build the C++ DSP engine for the host so the FFI unit tests run here.
+          if command -v clang++ >/dev/null 2>&1; then
+            clang++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Wno-unused-parameter \
+              -Iandroid/app/src/main/cpp android/app/src/main/cpp/wavelight_dsp.cpp \
+              -o "$CM_BUILD_DIR/libwavelight_dsp_host.dylib"
+            export WAVELIGHT_DSP_LIB="$CM_BUILD_DIR/libwavelight_dsp_host.dylib"
+          elif command -v g++ >/dev/null 2>&1; then
+            g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Wno-unused-parameter \
+              -Iandroid/app/src/main/cpp android/app/src/main/cpp/wavelight_dsp.cpp \
+              -o "$CM_BUILD_DIR/libwavelight_dsp_host.so"
+            export WAVELIGHT_DSP_LIB="$CM_BUILD_DIR/libwavelight_dsp_host.so"
+          else
+            echo "ERROR: Neither clang++ nor g++ is available for host DSP tests."
+            exit 1
+          fi
+          flutter test --reporter expanded
+
+      - name: Build debug APK
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter build apk --debug
+          ls -lh build/app/outputs/flutter-apk/
+
+    artifacts:
+      - build/app/outputs/flutter-apk/*.apk
+      - build/app/outputs/apk/debug/*.apk
+      - build/**/outputs/**/mapping.txt
+      - flutter_drive.log
+
+  android-release:
+    name: WaveLight Android Release
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      flutter: 3.50.3
+      java: 17
+    cache:
+      cache_paths:
+        - $HOME/.pub-cache
+        - $HOME/.gradle/caches
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+    scripts:
+      - name: Extract uploaded WaveLight project
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          ARCHIVE="$CM_BUILD_DIR/wavelight.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "ERROR: $ARCHIVE was not found."
+            echo "Upload wavelight.zip beside codemagic.yaml in the connected repository root."
+            ls -la
+            exit 1
+          fi
+          echo "Extracting WaveLight project archive..."
+          unzip -oq "$ARCHIVE" -d "$CM_BUILD_DIR" -x codemagic.yaml
+          test -f "$CM_BUILD_DIR/pubspec.yaml"
+          test -d "$CM_BUILD_DIR/lib"
+          test -d "$CM_BUILD_DIR/android"
+          echo "WaveLight project extracted successfully."
+
+      - name: Validate project root
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          test -f pubspec.yaml
+          test -f android/app/build.gradle
+
+      - name: Configure Android and Flutter paths
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          FLUTTER_BIN="$(command -v flutter)"
+          FLUTTER_SDK="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          test -d "$SDK_DIR"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$SDK_DIR" "$FLUTTER_SDK" > android/local.properties
+          flutter --version
+
+      - name: Resolve dependencies and run checks
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter pub get
+          flutter gen-l10n
+          dart run build_runner build --delete-conflicting-outputs
+          flutter analyze --no-fatal-infos
+          # Build the host DSP library so native FFI tests execute in release CI too.
+          if command -v clang++ >/dev/null 2>&1; then
+            clang++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Wno-unused-parameter \
+              -Iandroid/app/src/main/cpp android/app/src/main/cpp/wavelight_dsp.cpp \
+              -o "$CM_BUILD_DIR/libwavelight_dsp_host.dylib"
+            export WAVELIGHT_DSP_LIB="$CM_BUILD_DIR/libwavelight_dsp_host.dylib"
+          elif command -v g++ >/dev/null 2>&1; then
+            g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Wno-unused-parameter \
+              -Iandroid/app/src/main/cpp android/app/src/main/cpp/wavelight_dsp.cpp \
+              -o "$CM_BUILD_DIR/libwavelight_dsp_host.so"
+            export WAVELIGHT_DSP_LIB="$CM_BUILD_DIR/libwavelight_dsp_host.so"
+          else
+            echo "ERROR: Neither clang++ nor g++ is available for host DSP tests."
+            exit 1
+          fi
+          flutter test --reporter expanded
+
+      - name: Build release APK
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter build apk --release
+          ls -lh build/app/outputs/flutter-apk/
+
+      - name: Build release App Bundle
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          flutter build appbundle --release
+          ls -lh build/app/outputs/bundle/release/
+
+    artifacts:
+      - build/app/outputs/flutter-apk/*.apk
+      - build/app/outputs/bundle/release/*.aab
+      - build/app/outputs/mapping/release/mapping.txt
+      - flutter_drive.log
+    # No publishing block: no email address, Play credentials or store account is
+    # assumed. Release outputs are debug-signed unless you add a keystore in
+    # Codemagic and configure android/app/build.gradle signingConfigs.release.
